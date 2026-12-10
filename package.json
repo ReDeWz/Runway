@@ -1,0 +1,17 @@
+{
+  "name": "ranway",
+  "version": "0.1.0",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "private": true,
+  "scripts": {
+    "ui:dev": "npm --prefix ui run dev",
+    "ui:build": "npm --prefix ui run build",
+    "ui:check": "npm --prefix ui run typecheck",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "test:core": "cargo test -p dock-core"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}

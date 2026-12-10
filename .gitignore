@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target
+**/target
+Cargo.lock
+
+# Node & UI build artifacts
+node_modules/
+ui/node_modules/
+ui/dist/
+*.tsbuildinfo
+
+# Local runtime state, databases & personal logs
+*.db
+*.db-wal
+*.db-shm
+/data
+/runtimes
+/odd
+/extensions/*
+!extensions/README.md
+.env
+.env.local
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
