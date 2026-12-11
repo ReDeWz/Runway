@@ -142,6 +142,7 @@ impl LogStore {
     }
 
     pub fn push(&self, project_id: &str, service_id: &str, stream: LogStream, line: String) {
+        let Some(line) = clean_log_line(&line) else { return };
         let entry = LogEntry {
             id: self.seq.fetch_add(1, Ordering::Relaxed),
             timestamp_ms: Utc::now().timestamp_millis(),
@@ -526,10 +527,75 @@ fn build_shell_command(command_line: &str, working_dir: &Path) -> Command {
     }
 }
 
+/// Turns raw terminal output into a plain log line: removes ANSI escape sequences
+/// (colors, cursor/erase codes) and, for `\r`-redrawn progress output (cargo, npm),
+/// keeps only the final visible frame. Returns `None` when nothing visible remains.
+fn clean_log_line(raw: &str) -> Option<String> {
+    let mut plain = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            plain.push(c);
+            continue;
+        }
+        match chars.peek() {
+            // CSI: ESC [ params... final byte in @..~
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            // OSC: ESC ] ... terminated by BEL or ESC \
+            Some(']') => {
+                chars.next();
+                while let Some(n) = chars.next() {
+                    if n == '\x07' || (n == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                chars.next();
+            }
+        }
+    }
+    plain
+        .split('\r')
+        .rev()
+        .find(|seg| !seg.trim().is_empty())
+        .map(|seg| seg.trim_end().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn strips_ansi_color_codes_from_log_lines() {
+        let store = LogStore::new(10);
+        store.push("p", "s", LogStream::Stdout, "  \x1b[32m\x1b[1mVITE\x1b[22m v8.3.5\x1b[39m  ready".into());
+        assert_eq!(store.get_logs("s", None, 10)[0].line, "  VITE v8.3.5  ready");
+    }
+
+    #[test]
+    fn keeps_only_final_frame_of_carriage_return_progress() {
+        let store = LogStore::new(10);
+        let raw = "\x1b[1m\x1b[96m    Building\x1b[0m [=>  ] 4/384: proc-ma\r                    \r\x1b[1m\x1b[92m   Compiling\x1b[0m phf v0.14.0";
+        store.push("p", "s", LogStream::Stderr, raw.into());
+        assert_eq!(store.get_logs("s", None, 10)[0].line, "   Compiling phf v0.14.0");
+    }
+
+    #[test]
+    fn drops_lines_that_are_blank_after_cleanup() {
+        let store = LogStore::new(10);
+        store.push("p", "s", LogStream::Stdout, "   \r\x1b[2K".into());
+        store.push("p", "s", LogStream::Stdout, "".into());
+        assert!(store.get_logs("s", None, 10).is_empty());
+    }
 
     #[test]
     fn ring_buffer_caps_memory_at_max_lines() {
