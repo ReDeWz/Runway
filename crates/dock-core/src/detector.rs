@@ -897,11 +897,13 @@ fn parse_jvm_project(
         (ServiceRuntime::Maven, goal)
     } else {
         let gradlew = if dir.join("gradlew.bat").is_file() {
-            "gradlew.bat"
+            "gradlew.bat".to_string()
         } else if root.join("gradlew.bat").is_file() {
-            "..\\gradlew.bat"
+            // Walk back up to the root wrapper from however deep the subproject sits.
+            let depth = dir.strip_prefix(root).map(|rel| rel.components().count()).unwrap_or(1);
+            format!("{}gradlew.bat", "..\\".repeat(depth))
         } else {
-            "gradle"
+            "gradle".to_string()
         };
         let task = if lower.contains("spring-boot") {
             format!("{} bootRun", gradlew)
@@ -1420,6 +1422,26 @@ mod tests {
         assert_eq!(proj.category, ProjectCategory::Web);
         assert!(proj.tags.contains(&"angular".to_string()));
         assert_eq!(proj.services[0].port, Some(4200));
+    }
+
+    #[test]
+    fn nested_gradle_subprojects_call_root_wrapper_with_correct_relative_path() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("gradlew.bat"), "@echo off").unwrap();
+        std::fs::write(dir.path().join("settings.gradle.kts"), "rootProject.name = \"x\"").unwrap();
+        let app = dir.path().join("apps").join("core-api").join("app");
+        let gw = dir.path().join("apps").join("realtime-gateway");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&gw).unwrap();
+        std::fs::write(app.join("build.gradle.kts"), "plugins { id(\"mf.spring-boot-app\") }").unwrap();
+        std::fs::write(gw.join("build.gradle.kts"), "plugins { id(\"mf.spring-boot-app\") }").unwrap();
+
+        let proj = inspect_project_folder(dir.path()).unwrap();
+        let cmd = |name: &str| {
+            proj.services.iter().find(|s| s.name.starts_with(name)).map(|s| s.dev_command.clone()).unwrap()
+        };
+        assert_eq!(cmd("core-api"), r"..\..\..\gradlew.bat bootRun");
+        assert_eq!(cmd("realtime-gateway"), r"..\..\gradlew.bat bootRun");
     }
 
     #[test]
