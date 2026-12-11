@@ -1,4 +1,6 @@
+use crate::catalog::normalize_path_key;
 use crate::error::{DockError, DockResult};
+use crate::network::is_port_free;
 use crate::models::{
     DatabaseBinding, DatabaseEngine, DatabaseProvider, DatabaseRuntimeState, DbInstallProgress,
     HealthCheck, HealthCheckKind, LogStream, PortableEngineStatus, RuntimeStatus,
@@ -486,7 +488,7 @@ impl DatabaseOrchestrator {
     /// already held by something outside this project (e.g. a leftover container with a
     /// restart policy), instead of surfacing Docker's raw "port is already allocated".
     async fn ensure_compose_port_free(&self, binding: &DatabaseBinding, project_root: &Path) -> DockResult<()> {
-        if binding.port == 0 || std::net::TcpListener::bind(("127.0.0.1", binding.port)).is_ok() {
+        if binding.port == 0 || is_port_free(binding.port) {
             return Ok(());
         }
         let filter = format!("publish={}", binding.port);
@@ -666,22 +668,18 @@ fn binding_runtime_key(binding: &DatabaseBinding) -> String {
     }
 }
 
-fn normalize_path_for_compare(p: &str) -> String {
-    p.trim().replace('\\', "/").trim_end_matches('/').to_lowercase()
-}
-
 /// Given `docker ps` lines of `<name>\t<compose working_dir>`, returns the first container
 /// that does not belong to the compose project rooted at `project_root`. Docker records the
 /// compose file's folder as working_dir, so any folder inside the project root counts as own.
 fn foreign_port_owner(ps_output: &str, project_root: &Path) -> Option<String> {
-    let root = normalize_path_for_compare(&project_root.to_string_lossy());
+    let root = normalize_path_key(&project_root.to_string_lossy());
     ps_output
         .lines()
         .filter(|l| !l.trim().is_empty())
         .find_map(|line| {
             let (name, wd) = line.split_once('\t').unwrap_or((line, ""));
-            let wd = normalize_path_for_compare(wd);
-            let own = !wd.is_empty() && (wd == root || wd.starts_with(&format!("{root}/")));
+            let wd = normalize_path_key(wd);
+            let own = !wd.is_empty() && (wd == root || wd.starts_with(&format!("{root}\\")));
             (!own).then(|| name.trim().to_string())
         })
 }
