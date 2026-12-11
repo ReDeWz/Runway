@@ -469,6 +469,8 @@ impl DatabaseOrchestrator {
         args.extend(["up".into(), "-d".into()]);
         args.extend(binding.compose_services.iter().cloned());
 
+        self.ensure_compose_port_free(binding, project_root).await?;
+
         self.logs.push(&binding.project_id, &binding.id, LogStream::System, format!("[Ranway DB] Running: docker {}", args.join(" ")));
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_checked("docker", &arg_refs, Some(project_root), "docker compose up").await?;
@@ -478,6 +480,29 @@ impl DatabaseOrchestrator {
         }
         self.record_running(key, binding, None, None, Some(project_root.to_path_buf()), Some(compose_file.to_string()), None);
         Ok(())
+    }
+
+    /// Fails fast with an actionable message when the host port of a compose database is
+    /// already held by something outside this project (e.g. a leftover container with a
+    /// restart policy), instead of surfacing Docker's raw "port is already allocated".
+    async fn ensure_compose_port_free(&self, binding: &DatabaseBinding, project_root: &Path) -> DockResult<()> {
+        if binding.port == 0 || std::net::TcpListener::bind(("127.0.0.1", binding.port)).is_ok() {
+            return Ok(());
+        }
+        let filter = format!("publish={}", binding.port);
+        let ps = hidden_command("docker")
+            .args(["ps", "--filter", &filter, "--format", "{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}"])
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        if ps.trim().is_empty() {
+            return Err(DockError::DatabaseEngine(port_conflict_message(binding.port, &binding.name, None)));
+        }
+        match foreign_port_owner(&ps, project_root) {
+            Some(owner) => Err(DockError::DatabaseEngine(port_conflict_message(binding.port, &binding.name, Some(&owner)))),
+            None => Ok(()),
+        }
     }
 
     async fn start_docker_shared(&self, binding: &DatabaseBinding, key: &str) -> DockResult<()> {
@@ -641,6 +666,38 @@ fn binding_runtime_key(binding: &DatabaseBinding) -> String {
     }
 }
 
+fn normalize_path_for_compare(p: &str) -> String {
+    p.trim().replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Given `docker ps` lines of `<name>\t<compose working_dir>`, returns the first container
+/// that does not belong to the compose project rooted at `project_root`. Docker records the
+/// compose file's folder as working_dir, so any folder inside the project root counts as own.
+fn foreign_port_owner(ps_output: &str, project_root: &Path) -> Option<String> {
+    let root = normalize_path_for_compare(&project_root.to_string_lossy());
+    ps_output
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .find_map(|line| {
+            let (name, wd) = line.split_once('\t').unwrap_or((line, ""));
+            let wd = normalize_path_for_compare(wd);
+            let own = !wd.is_empty() && (wd == root || wd.starts_with(&format!("{root}/")));
+            (!own).then(|| name.trim().to_string())
+        })
+}
+
+fn port_conflict_message(port: u16, db_name: &str, container: Option<&str>) -> String {
+    match container {
+        Some(c) => format!(
+            "Port {port} needed by {db_name} is already in use by Docker container '{c}', which does not belong to this project. \
+             Stop it with `docker stop {c}` (and `docker update --restart=no {c}` if it starts again with Docker), or change this database port."
+        ),
+        None => format!(
+            "Port {port} needed by {db_name} is already in use by another process. Free the port or change this database port."
+        ),
+    }
+}
+
 fn non_empty<'a>(val: &'a str, fallback: &'a str) -> &'a str {
     if val.trim().is_empty() { fallback } else { val }
 }
@@ -727,4 +784,58 @@ fn dir_size_mb(dir: &Path) -> f64 {
         }
     }
     ((total as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod port_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn reports_standalone_container_holding_the_port_as_foreign() {
+        let ps = "icedfox-postgres\t\n";
+        let root = Path::new(r"C:\Users\ReDeW\Desktop\ModsFoundry");
+        assert_eq!(foreign_port_owner(ps, root), Some("icedfox-postgres".to_string()));
+    }
+
+    #[test]
+    fn container_from_another_compose_project_is_foreign() {
+        let ps = "petconnect-db-1\tE:/PetConnect\n";
+        let root = Path::new(r"C:\Users\ReDeW\Desktop\ModsFoundry");
+        assert_eq!(foreign_port_owner(ps, root), Some("petconnect-db-1".to_string()));
+    }
+
+    #[test]
+    fn own_compose_container_is_not_foreign_regardless_of_case_and_separators() {
+        let ps = "modsfoundry-postgres-1\tc:/users/redew/desktop/modsfoundry/\n";
+        let root = Path::new(r"C:\Users\ReDeW\Desktop\ModsFoundry");
+        assert_eq!(foreign_port_owner(ps, root), None);
+    }
+
+    #[test]
+    fn own_container_with_compose_file_in_subfolder_is_not_foreign() {
+        let ps = "modsfoundry-postgres-1\tC:/Users/ReDeW/Desktop/ModsFoundry/infra/docker\n";
+        let root = Path::new(r"C:\Users\ReDeW\Desktop\ModsFoundry");
+        assert_eq!(foreign_port_owner(ps, root), None);
+    }
+
+    #[test]
+    fn sibling_folder_sharing_a_name_prefix_is_foreign() {
+        let ps = "other-db-1\tC:/Users/ReDeW/Desktop/ModsFoundry2\n";
+        let root = Path::new(r"C:\Users\ReDeW\Desktop\ModsFoundry");
+        assert_eq!(foreign_port_owner(ps, root), Some("other-db-1".to_string()));
+    }
+
+    #[test]
+    fn empty_docker_output_has_no_owner() {
+        assert_eq!(foreign_port_owner("", Path::new(r"C:\x")), None);
+    }
+
+    #[test]
+    fn busy_port_message_names_container_and_fix_commands() {
+        let msg = port_conflict_message(5432, "ModsFoundry DB", Some("icedfox-postgres"));
+        assert!(msg.contains("Port 5432"));
+        assert!(msg.contains("icedfox-postgres"));
+        assert!(msg.contains("docker stop icedfox-postgres"));
+        assert!(msg.contains("docker update --restart=no icedfox-postgres"));
+    }
 }
